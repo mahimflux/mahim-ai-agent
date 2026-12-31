@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
 from urllib.parse import urlparse
@@ -38,9 +39,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 GEMINI_FALLBACK_MODEL = os.getenv(
-    "GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite"
+    "GEMINI_FALLBACK_MODEL", "gemini-2.0-flash"
 ).strip()
 
 NOTION_API_KEY = os.getenv("NOTION_API_KEY", "").strip()
@@ -64,6 +65,9 @@ MAX_HISTORY_MESSAGES = max(
 )
 MAX_USER_MESSAGE = 8000
 MAX_TELEGRAM_REPLY = 4000
+USER_COOLDOWN_SECONDS = max(1, int(os.getenv("USER_COOLDOWN_SECONDS", "2")))
+MAX_NOTION_PAGES = max(1, int(os.getenv("MAX_NOTION_PAGES", "10")))
+MAX_IMAGE_BYTES = max(256_000, int(os.getenv("MAX_IMAGE_BYTES", "5000000")))
 
 SYSTEM_PROMPT = """
 You are Ask Mahim, a reliable bilingual AI assistant and crypto/Web3 guide.
@@ -113,18 +117,26 @@ HTTP_HEADERS = {
     "User-Agent": "AskMahimBot/1.0 (+https://t.me/AskMahim_bot)"
 }
 
-db_lock = threading.Lock()
+db_lock = threading.RLock()
+user_last_request = {}
+user_request_lock = threading.Lock()
+publish_lock = asyncio.Lock()
 
 
 # ---------------------------------------------------------------------------
 # Database: conversation history and published links
 # ---------------------------------------------------------------------------
 
+@contextmanager
 def db_connect():
+    """Open a SQLite connection and always close it after use."""
     conn = sqlite3.connect(DATABASE_PATH, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        yield conn
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -249,7 +261,11 @@ def run_web_server():
         ("0.0.0.0", port),
         HealthHandler,
     )
-    server.serve_forever()
+    log.info("Health server listening on port %s", port)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 # ---------------------------------------------------------------------------
@@ -382,42 +398,44 @@ def notion_plain_text(block: dict) -> str:
 
 
 async def fetch_notion_context(query: str) -> str:
+    """Read up to MAX_NOTION_PAGES of blocks from the configured Notion page."""
     if not NOTION_API_KEY or not NOTION_PAGE_ID:
         return ""
 
     headers = {
         "Authorization": f"Bearer {NOTION_API_KEY}",
-        "Notion-Version": "2026-12-01",
+        "Notion-Version": "2022-06-28",
         "Content-Type": "application/json",
     }
-
-    url = (
-        f"https://api.notion.com/v1/blocks/"
-        f"{NOTION_PAGE_ID}/children"
-    )
-
+    url = f"https://api.notion.com/v1/blocks/{NOTION_PAGE_ID}/children"
     collected = []
+    cursor = None
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.get(
-                url,
-                headers=headers,
-                params={"page_size": 100},
-            )
-            response.raise_for_status()
+            for _ in range(MAX_NOTION_PAGES):
+                params = {"page_size": 100}
+                if cursor:
+                    params["start_cursor"] = cursor
 
-            for block in response.json().get("results", []):
-                text = notion_plain_text(block)
+                response = await client.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                payload = response.json()
 
-                if text:
-                    collected.append(text)
+                for block in payload.get("results", []):
+                    block_text = notion_plain_text(block)
+                    if block_text:
+                        collected.append(block_text)
 
-    except (httpx.HTTPError, ValueError) as exc:
-        log.warning(
-            "Notion read failed: %s",
-            type(exc).__name__,
-        )
+                if not payload.get("has_more"):
+                    break
+
+                cursor = payload.get("next_cursor")
+                if not cursor:
+                    break
+
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        log.warning("Notion read failed: %s", type(exc).__name__)
         return ""
 
     return "\n".join(collected)[:12000]
@@ -458,11 +476,11 @@ def extract_rss_items(root: ET.Element):
                     image = image or child.get("url", "")
 
             if title and link:
-                clean_description = re.sub(
+                clean_description = html.unescape(re.sub(
                     r"<[^>]+>",
                     " ",
                     description,
-                )[:500]
+                ))[:500]
 
                 items.append((
                     title,
@@ -511,11 +529,11 @@ def extract_rss_items(root: ET.Element):
         )
 
         if title and link:
-            clean_content = re.sub(
+            clean_content = html.unescape(re.sub(
                 r"<[^>]+>",
                 " ",
                 content,
-            )[:500]
+            ))[:500]
 
             items.append((
                 title,
@@ -813,9 +831,9 @@ def format_post(text: str, link: str):
     if rest:
         result += f"\n{html.escape(rest)}"
 
-    if link:
+    parsed_link = urlparse(link) if link else None
+    if parsed_link and parsed_link.scheme in ("http", "https") and parsed_link.netloc:
         safe_link = html.escape(link, quote=True)
-
         result += (
             f'\n\n🔗 <a href="{safe_link}">Source</a>'
             "\n⚠️ DYOR. Not financial advice."
@@ -836,12 +854,14 @@ async def download_image(url: str):
                 response = await client.get(url)
                 response.raise_for_status()
 
-                content_type = response.headers.get(
-                    "content-type",
-                    "",
-                )
+                content_type = response.headers.get("content-type", "").lower()
+                content_length = response.headers.get("content-length")
 
-                if content_type.startswith("image/"):
+                if (
+                    content_type.startswith("image/")
+                    and (not content_length or int(content_length) <= MAX_IMAGE_BYTES)
+                    and len(response.content) <= MAX_IMAGE_BYTES
+                ):
                     return response.content
 
         except (httpx.HTTPError, ValueError) as exc:
@@ -910,24 +930,24 @@ async def publish_post(
 
 
 async def make_and_publish(app: Application):
-    post = await generate_channel_post()
+    # Prevent /aipost and the scheduled publisher from posting simultaneously.
+    async with publish_lock:
+        post = await generate_channel_post()
 
-    if not post:
-        return False
+        if not post:
+            return False
 
-    text, link, image = post
+        text, link, image = post
 
-    success = await publish_post(
-        app,
-        text,
-        link,
-        image,
-    )
+        if link and was_published(link):
+            return False
 
-    if success and link:
-        mark_published(link)
+        success = await publish_post(app, text, link, image)
 
-    return success
+        if success and link:
+            mark_published(link)
+
+        return success
 
 
 # ---------------------------------------------------------------------------
@@ -1013,21 +1033,38 @@ async def reply(
         return
 
     chat_id = update.effective_chat.id
+    user_id = update.effective_user.id if update.effective_user else chat_id
+    now = datetime.now(timezone.utc).timestamp()
+
+    with user_request_lock:
+        previous = user_last_request.get(user_id, 0)
+        is_rate_limited = now - previous < USER_COOLDOWN_SECONDS
+        if not is_rate_limited:
+            user_last_request[user_id] = now
+
+    if is_rate_limited:
+        await message.reply_text("একটু অপেক্ষা করে আবার মেসেজ পাঠাও।")
+        return
 
     await context.bot.send_chat_action(
         chat_id=chat_id,
         action=ChatAction.TYPING,
     )
 
-    history = get_history(chat_id)
-
-    notion_context = await fetch_notion_context(user_text)
-
-    answer = await ask_gemini(
-        user_text,
-        history=history,
-        extra_context=notion_context,
-    )
+    try:
+        history = get_history(chat_id)
+        notion_context = await fetch_notion_context(user_text)
+        answer = await ask_gemini(
+            user_text,
+            history=history,
+            extra_context=notion_context,
+        )
+    except Exception:
+        log.exception("Message handling failed")
+        await message.reply_text(
+            "দুঃখিত, সাময়িক সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করো।"
+        )
+        return
 
     if not answer.startswith("দুঃখিত, এই মুহূর্তে"):
         save_message(
@@ -1067,7 +1104,8 @@ async def status(
         "Ask Mahim is running.\n"
         f"Gemini model: {GEMINI_MODEL}\n"
         f"Notion: {notion_status}\n"
-        f"Auto-post interval: {POST_INTERVAL_HOURS} hours"
+        f"Auto-post interval: {POST_INTERVAL_HOURS} hours\n"
+        f"User cooldown: {USER_COOLDOWN_SECONDS} seconds"
     )
 
 
