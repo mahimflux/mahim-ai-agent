@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import threading
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -19,9 +20,17 @@ logging.basicConfig(level=logging.WARNING)
 MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
 SYSTEM_PROMPT = (
-    "You are Mahim AI Agent, a helpful Telegram assistant. "
+    "You are Ask Mahim, a helpful Telegram assistant. "
     "Reply in the user's language. Keep answers short and clear."
 )
+
+FEEDS = [
+    "https://cointelegraph.com/rss",
+    "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    "https://decrypt.co/feed",
+    "https://blog.ethereum.org/feed.xml",
+]
+posted_links = set()
 
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
@@ -52,15 +61,11 @@ async def ask_gemini(text):
     key = os.getenv("GEMINI_API_KEY", "").strip()
 
     if not key:
-        return "GEMINI_API_KEY পাওয়া যায়নি।"
+        return "GEMINI_API_KEY পাওয়া যায়নি।"
 
     body = {
-        "system_instruction": {
-            "parts": [{"text": SYSTEM_PROMPT}]
-        },
-        "contents": [
-            {"role": "user", "parts": [{"text": text}]}
-        ],
+        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": [{"text": text}]}],
     }
 
     async with httpx.AsyncClient(timeout=60) as client:
@@ -69,7 +74,6 @@ async def ask_gemini(text):
                 "https://generativelanguage.googleapis.com/v1beta/"
                 f"models/{model}:generateContent"
             )
-
             try:
                 response = await client.post(
                     url,
@@ -77,19 +81,15 @@ async def ask_gemini(text):
                     headers={"x-goog-api-key": key},
                 )
                 response.raise_for_status()
-
                 data = response.json()
                 parts = data["candidates"][0]["content"]["parts"]
-
                 answer = "".join(
                     p.get("text", "")
                     for p in parts
                     if not p.get("thought")
                 )
-
                 if answer.strip():
                     return answer.strip()
-
             except httpx.HTTPStatusError as error:
                 logging.warning(
                     "%s returned HTTP %s",
@@ -102,31 +102,58 @@ async def ask_gemini(text):
     return "দুঃখিত, এখন উত্তর দিতে পারছি না।"
 
 
+async def fetch_news():
+    items = []
+    async with httpx.AsyncClient(
+        timeout=20,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0"},
+    ) as client:
+        for feed in FEEDS:
+            try:
+                response = await client.get(feed)
+                response.raise_for_status()
+                root = ET.fromstring(response.content)
+                for item in root.findall("./channel/item")[:5]:
+                    title = item.findtext("title", "").strip()
+                    link = item.findtext("link", "").strip()
+                    info = item.findtext("description", "")[:400]
+                    if title and link and link not in posted_links:
+                        items.append((title, link, info))
+            except Exception as error:
+                logging.warning("Feed failed: %s %r", feed, error)
+    return items
+
+
 async def generate_channel_post():
-    prompt = """
-Create one original English Telegram channel post.
+    items = await fetch_news()
+    if not items:
+        return ""
 
-Topic: Crypto, blockchain, NFT, airdrop education,
-Web3 security, and responsible earning awareness.
+    listing = "\n\n".join(
+        f"{n}. {title}\n{info}"
+        for n, (title, link, info) in enumerate(items, 1)
+    )
+    prompt = (
+        "Pick the ONE most useful item about crypto, NFT, airdrops "
+        "or earning. Skip ads, price predictions and anything risky. "
+        "Line 1: only the item number. Then write an English Telegram "
+        "post under 150 words using only facts from that item. "
+        "Never promise profit.\n\n" + listing
+    )
 
-Rules:
-- Write in clear, engaging English.
-- Keep it around 150-250 words.
-- Use a catchy title and suitable emojis.
-- Include useful educational information.
-- Never promise guaranteed profit or income.
-- Never invent breaking news, token prices, partnerships,
-  airdrop deadlines, or project announcements.
-- Never promote unverified airdrops or suspicious links.
-- Never ask for seed phrases, private keys, or deposits.
-- If discussing an airdrop, explain that users must
-  verify it through the project's official channels.
-- Do not pretend that you have verified live news.
-- End with relevant hashtags.
-- Return only the post, without explanations.
-"""
+    answer = await ask_gemini(prompt)
+    first, _, post = answer.partition("\n")
+    number = first.strip(" .*#")
 
-    return await ask_gemini(prompt)
+    if not number.isdecimal() or not 1 <= int(number) <= len(items):
+        return ""
+    if not post.strip():
+        return ""
+
+    link = items[int(number) - 1][1]
+    posted_links.add(link)
+    return f"{post.strip()}\n\n🔗 {link}\n⚠️ Not financial advice. DYOR."
 
 
 async def publish_post(app, post):
@@ -134,7 +161,7 @@ async def publish_post(app, post):
         logging.warning("CHANNEL_ID is missing.")
         return False
 
-    if not post or post.startswith("দুঃখিত"):
+    if not post:
         logging.warning("Post generation failed.")
         return False
 
@@ -142,11 +169,8 @@ async def publish_post(app, post):
         await app.bot.send_message(
             chat_id=CHANNEL_ID,
             text=post[:4000],
-            disable_web_page_preview=True,
         )
-        logging.warning("Channel post published successfully.")
         return True
-
     except Exception as error:
         logging.warning("Channel publishing failed: %r", error)
         return False
@@ -154,77 +178,55 @@ async def publish_post(app, post):
 
 def is_admin(update):
     user = update.effective_user
-
-    return (
-        user is not None
-        and ADMIN_USER_ID
-        and str(user.id) == ADMIN_USER_ID
-    )
+    return user is not None and str(user.id) == ADMIN_USER_ID
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "Assalamu Alaikum! I am Mahim AI Agent.\n\n"
-        "Ask me anything!\n"
-        "/aipost - Generate and publish an AI post\n"
-        "/post Your text - Publish your own post\n"
-        "/status - Check bot status"
+        "I'm Ask Mahim, your personal AI agent 👾\n\n"
+        "💬 Ask me anything\n"
+        "📚 Learn about tech and Web3\n\n"
+        "Let's get started! 🚀"
     )
 
 
 async def reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_chat.send_action("typing")
-
     answer = await ask_gemini(update.message.text)
-
     await update.message.reply_text(answer[:4000])
 
 
 async def aipost(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text(
-            "You are not authorized to use this command."
-        )
+        await update.effective_message.reply_text("Not authorized.")
         return
 
-    await update.effective_message.reply_text(
-        "Generating your AI post..."
-    )
-
+    await update.effective_message.reply_text("Searching news...")
     post = await generate_channel_post()
 
     if await publish_post(context.application, post):
-        await update.effective_message.reply_text(
-            "Successfully published to your Telegram channel."
-        )
+        await update.effective_message.reply_text("Published ✅")
     else:
         await update.effective_message.reply_text(
-            "Post failed. Check Render logs and Gemini API."
+            "Post failed. Check Render logs."
         )
 
 
-async def manual_post(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def manual_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text(
-            "You are not authorized to use this command."
-        )
+        await update.effective_message.reply_text("Not authorized.")
         return
 
-    post = " ".join(context.args).strip()
+    parts = update.effective_message.text.split(maxsplit=1)
 
-    if not post:
+    if len(parts) < 2:
         await update.effective_message.reply_text(
             "Usage:\n/post Your message here"
         )
         return
 
-    if await publish_post(context.application, post):
-        await update.effective_message.reply_text(
-            "Your post was published successfully."
-        )
+    if await publish_post(context.application, parts[1]):
+        await update.effective_message.reply_text("Published ✅")
     else:
         await update.effective_message.reply_text(
             "Publishing failed. Check Render logs."
@@ -233,14 +235,12 @@ async def manual_post(
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
-        await update.effective_message.reply_text(
-            "You are not authorized."
-        )
+        await update.effective_message.reply_text("Not authorized.")
         return
 
     await update.effective_message.reply_text(
-        "Mahim AI Agent is running.\n"
-        f"Channel: {CHANNEL_ID or 'Not configured'}\n"
+        "Ask Mahim is running.\n"
+        f"Channel: {CHANNEL_ID}\n"
         f"Auto-post interval: {POST_INTERVAL_HOURS} hours"
     )
 
@@ -252,7 +252,6 @@ async def auto_publisher(app):
         try:
             post = await generate_channel_post()
             await publish_post(app, post)
-
         except Exception as error:
             logging.warning("Auto publisher error: %r", error)
 
@@ -260,66 +259,8 @@ async def auto_publisher(app):
 
 
 async def post_init(app):
-    app.bot_data["auto_task"] = asyncio.create_task(
-        auto_publisher(app)
-    )
+    app.bot_data["auto_task"] = asyncio.create_task(auto_publisher(app))
 
 
 async def post_shutdown(app):
-    task = app.bot_data.get("auto_task")
-
-    if task:
-        task.cancel()
-
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-
-def main():
-    token = os.getenv("BOT_TOKEN", "").strip()
-
-    if not token:
-        raise ValueError("BOT_TOKEN is missing!")
-
-    if not CHANNEL_ID:
-        raise ValueError("CHANNEL_ID is missing!")
-
-    if not ADMIN_USER_ID:
-        raise ValueError("ADMIN_USER_ID is missing!")
-
-    threading.Thread(
-        target=run_web_server,
-        daemon=True,
-    ).start()
-
-    app = (
-        Application.builder()
-        .token(token)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("aipost", aipost))
-    app.add_handler(CommandHandler("post", manual_post))
-    app.add_handler(CommandHandler("status", status))
-
-    app.add_handler(
-        MessageHandler(
-            filters.UpdateType.MESSAGE
-            & filters.TEXT
-            & ~filters.COMMAND,
-            reply,
-        )
-    )
-
-    print("Mahim AI Agent is running!", flush=True)
-
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+    task = app.bot_data.g
