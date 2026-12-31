@@ -11,11 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 from telegram import Update
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
+    Application, CommandHandler, MessageHandler, ContextTypes, filters,
 )
 
 logging.basicConfig(level=logging.WARNING)
@@ -32,13 +28,13 @@ FEEDS = [
     "https://blog.ethereum.org/feed.xml",
 ]
 TG_CHANNELS = ["injectiveann", "airdrops_io"]
+AGENT = {"User-Agent": "Mozilla/5.0"}
 
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 POST_INTERVAL_HOURS = int(os.getenv("POST_INTERVAL_HOURS", "6"))
 
 posted_links = set()
-images = {}
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -59,11 +55,14 @@ def run_web_server():
     ThreadingHTTPServer(("0.0.0.0", port), HealthHandler).serve_forever()
 
 
+def web_client():
+    return httpx.AsyncClient(
+        timeout=20, follow_redirects=True, headers=AGENT
+    )
+
+
 async def ask_gemini(text):
     key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not key:
-        return "GEMINI_API_KEY পাওয়া যায়নি।"
-
     body = {
         "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": text}]}],
@@ -87,13 +86,13 @@ async def ask_gemini(text):
                     return answer.strip()
             except Exception as error:
                 logging.warning("%s failed: %s", model, type(error).__name__)
-    return "দুঃখিত, এখন উত্তর দিতে পারছি না।"
+    return "Sorry, I can't answer right now."
 
 
 async def fetch_telegram():
     items = []
     limit = datetime.now(timezone.utc) - timedelta(hours=48)
-    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+    async with web_client() as client:
         for name in TG_CHANNELS:
             try:
                 page = (await client.get(f"https://t.me/s/{name}")).text
@@ -113,15 +112,11 @@ async def fetch_telegram():
                     )
                     photo = re.search(
                         r"message_photo_wrap[^>]*"
-                        r"background-image:url\('([^']+)'",
-                        block,
+                        r"background-image:url\('([^']+)'", block
                     )
-                    items.append((
-                        f"{name} ({when:%d %b})",
-                        link,
-                        clean[:600],
-                        photo.group(1) if photo else "",
-                    ))
+                    info = f"Posted {when:%d %B}. {clean[:700]}"
+                    image = photo.group(1) if photo else ""
+                    items.append((name, link, info, image))
             except Exception as error:
                 logging.warning("Channel failed: %s %r", name, error)
     return items
@@ -129,11 +124,7 @@ async def fetch_telegram():
 
 async def fetch_news():
     items = []
-    async with httpx.AsyncClient(
-        timeout=20,
-        follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0"},
-    ) as client:
+    async with web_client() as client:
         for feed in FEEDS:
             try:
                 response = await client.get(feed)
@@ -155,68 +146,104 @@ async def fetch_news():
     return await fetch_telegram() + items
 
 
+async def find_image(link):
+    if link.startswith("https://t.me/"):
+        return ""
+    try:
+        async with web_client() as client:
+            page = (await client.get(link)).text
+        found = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+        return html.unescape(found.group(1)) if found else ""
+    except Exception:
+        return ""
+
+
 async def generate_channel_post():
     items = await fetch_news()
     if not items:
-        return ""
+        return None
 
     listing = "\n\n".join(
         f"{n}. {t}\n{i}" for n, (t, _, i, _) in enumerate(items, 1)
     )
     prompt = (
         "Pick the ONE most useful item about crypto, NFT, airdrops or "
-        "earning. Skip ads, price predictions, expired events and risky "
-        "offers. Line 1: only the item number. Then write in simple "
-        "Bangla: an emoji and a short headline, then 3 short lines, each "
-        "starting with an emoji. Under 90 words, no * or # symbols. Use "
-        "only facts from the item. Never invent dates or rewards.\n"
-        f"Today is {datetime.now(timezone.utc):%d %B %Y}.\n\n" + listing
+        "earning. Skip ads, price predictions, risky offers, and anything "
+        "expired or ending within 24 hours. If none qualifies, reply 0. "
+        "Line 1: only the item number. Then write in simple English:\n"
+        "an emoji and a short title\n"
+        "then up to 3 short lines: 'Step 1:', 'Step 2:' if the item has "
+        "real steps, otherwise key points starting with an emoji.\n"
+        "Under 60 words, no * or # symbols. Use only facts from the item. "
+        "Never invent steps, dates or rewards.\n"
+        f"Now: {datetime.now(timezone.utc):%d %B %Y %H:%M} UTC.\n\n"
+        + listing
     )
     answer = await ask_gemini(prompt)
-    first, _, post = answer.partition("\n")
+    first, _, text = answer.partition("\n")
     number = first.strip(" .*#")
     if not number.isdecimal() or not 1 <= int(number) <= len(items):
-        return ""
-    if not post.strip():
-        return ""
+        return None
+    if not text.strip():
+        return None
 
     _, link, _, image = items[int(number) - 1]
     posted_links.add(link)
-    post = f"{post.replace('*', '').strip()}\n\n🔗 বিস্তারিত: {link}"
-    images[post] = image
-    return post
+    text = text.replace("*", "").strip()
+    return text, link, image or await find_image(link)
 
 
-def format_post(post, size):
-    head, _, rest = post[:size].partition("\n")
-    return f"<b>{html.escape(head)}</b>\n{html.escape(rest)}"
+def format_post(text, link):
+    head, _, rest = text[:800].partition("\n")
+    result = f"<b>{html.escape(head)}</b>\n{html.escape(rest)}"
+    if link:
+        result += (
+            f'\n\n🔗 <a href="{html.escape(link)}">Source</a>'
+            "\n⚠️ DYOR. Not financial advice."
+        )
+    return result
 
 
-async def publish_post(app, post):
-    if not post:
-        return False
+async def download_image(url):
+    if url:
+        try:
+            async with web_client() as client:
+                response = await client.get(url)
+                response.raise_for_status()
+                return response.content
+        except Exception as error:
+            logging.warning("Image download failed: %r", error)
+    if os.path.exists("banner.jpg"):
+        with open("banner.jpg", "rb") as file:
+            return file.read()
+    return None
 
-    image = images.pop(post, "")
-    if image:
+
+async def publish_post(app, text, link="", image=""):
+    caption = format_post(text, link)
+    photo = await download_image(image)
+    if photo:
         try:
             await app.bot.send_photo(
-                CHANNEL_ID,
-                image,
-                caption=format_post(post, 1000),
-                parse_mode="HTML",
+                CHANNEL_ID, photo, caption=caption, parse_mode="HTML"
             )
             return True
         except Exception as error:
             logging.warning("Photo failed: %r", error)
-
     try:
         await app.bot.send_message(
-            CHANNEL_ID, format_post(post, 4000), parse_mode="HTML"
+            CHANNEL_ID, caption, parse_mode="HTML",
+            disable_web_page_preview=True,
         )
         return True
     except Exception as error:
-        logging.warning("Channel publishing failed: %r", error)
+        logging.warning("Publishing failed: %r", error)
         return False
+
+
+async def make_and_publish(app):
+    post = await generate_channel_post()
+    return bool(post) and await publish_post(app, *post)
 
 
 def is_admin(update):
@@ -243,11 +270,10 @@ async def aipost(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         await update.effective_message.reply_text("Not authorized.")
         return
-    await update.effective_message.reply_text("Searching news...")
-    post = await generate_channel_post()
-    ok = await publish_post(context.application, post)
+    await update.effective_message.reply_text("Searching...")
+    ok = await make_and_publish(context.application)
     await update.effective_message.reply_text(
-        "Published ✅" if ok else "Post failed. Check Render logs."
+        "Published ✅" if ok else "No suitable post. Check Render logs."
     )
 
 
@@ -257,11 +283,11 @@ async def manual_post(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     parts = update.effective_message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await update.effective_message.reply_text("Usage:\n/post Your message")
+        await update.effective_message.reply_text("Usage: /post Your message")
         return
     ok = await publish_post(context.application, parts[1])
     await update.effective_message.reply_text(
-        "Published ✅" if ok else "Publishing failed. Check Render logs."
+        "Published ✅" if ok else "Publishing failed."
     )
 
 
@@ -271,8 +297,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.effective_message.reply_text(
         "Ask Mahim is running.\n"
-        f"Channel: {CHANNEL_ID}\n"
-        f"Auto-post interval: {POST_INTERVAL_HOURS} hours"
+        f"Auto-post every {POST_INTERVAL_HOURS} hours"
     )
 
 
@@ -280,8 +305,7 @@ async def auto_publisher(app):
     await asyncio.sleep(60)
     while True:
         try:
-            post = await generate_channel_post()
-            await publish_post(app, post)
+            await make_and_publish(app)
         except Exception as error:
             logging.warning("Auto publisher error: %r", error)
         await asyncio.sleep(POST_INTERVAL_HOURS * 3600)
@@ -295,23 +319,14 @@ async def post_shutdown(app):
     task = app.bot_data.get("auto_task")
     if task:
         task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
 
 
 def main():
     token = os.getenv("BOT_TOKEN", "").strip()
-    if not token:
-        raise ValueError("BOT_TOKEN is missing!")
-    if not CHANNEL_ID:
-        raise ValueError("CHANNEL_ID is missing!")
-    if not ADMIN_USER_ID:
-        raise ValueError("ADMIN_USER_ID is missing!")
+    if not token or not CHANNEL_ID or not ADMIN_USER_ID:
+        raise ValueError("Set BOT_TOKEN, CHANNEL_ID and ADMIN_USER_ID")
 
     threading.Thread(target=run_web_server, daemon=True).start()
-
     app = (
         Application.builder()
         .token(token)
@@ -323,13 +338,9 @@ def main():
     app.add_handler(CommandHandler("aipost", aipost))
     app.add_handler(CommandHandler("post", manual_post))
     app.add_handler(CommandHandler("status", status))
-    app.add_handler(
-        MessageHandler(
-            filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
-            reply,
-        )
-    )
-
+    app.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND, reply
+    ))
     print("Ask Mahim is running!", flush=True)
     app.run_polling()
 
