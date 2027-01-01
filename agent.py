@@ -5,6 +5,7 @@ import json
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -20,6 +21,13 @@ AUTO_DEFAULT = bot.AUTO_PUBLISH_ENABLED
 original_reply = bot.reply
 original_post_init = bot.post_init
 original_post_shutdown = bot.post_shutdown
+original_fetch_notion = bot.fetch_notion_context
+allow_notion = ContextVar("allow_notion", default=False)
+
+
+async def admin_only_notion(query):
+    """Notion পড়া যাবে শুধু অ্যাডমিনের মেসেজে।"""
+    return await original_fetch_notion(query) if allow_notion.get() else ""
 
 ROUTER = """You convert the channel owner's message (Bangla, Banglish or English) into JSON.
 Current time in Dhaka: {now}.
@@ -112,7 +120,11 @@ async def make_draft(topic):
         return None
     listing = "\n\n".join(f"{i}. {x[2][:400]}" for i, x in enumerate(items, 1))
     answer = await bot.ask_gemini(
+        f"Today is {datetime.now(DHAKA):%d %B %Y %H:%M} (Dhaka). "
         "Pick ONE post about earning, airdrop, NFT or a crypto project. "
+        "Never pick or mention a deadline that has passed. "
+        "If a post lists several projects, write about only one that is still open. "
+        "Do not number the post text. "
         f"Owner's topic (may be empty): {topic}. "
         "Reject ads, referral spam, guaranteed profit and seed phrase requests. "
         "Output its number on the first line, then a short Bangla post "
@@ -254,6 +266,7 @@ async def act(update, context, plan):
 
 async def smart_reply(update, context):
     message = update.effective_message
+    allow_notion.set(bool(bot.is_admin(update)))
     if not message or not message.text or not bot.is_admin(update):
         await original_reply(update, context)
         return
@@ -316,6 +329,7 @@ async def post_shutdown(app):
 bot.AUTO_PUBLISH_ENABLED = True  # লুপ চলবে, পোস্ট হবে শুধু অন থাকলে
 bot.auto_publisher = auto_publisher
 bot.reply = smart_reply
+bot.fetch_notion_context = admin_only_notion
 bot.post_init = post_init
 bot.post_shutdown = post_shutdown
 
