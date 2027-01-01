@@ -33,15 +33,18 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 log = logging.getLogger("askmahim")
+# httpx logs full request URLs, which include the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 ADMIN_USER_ID = os.getenv("ADMIN_USER_ID", "").strip()
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_FALLBACK_MODEL = os.getenv(
-    "GEMINI_FALLBACK_MODEL", "gemini-2.0-flash"
+    "GEMINI_FALLBACK_MODEL", "gemini-3.8-flash"
 ).strip()
 
 NOTION_API_KEY = os.getenv("NOTION_API_KEY", "").strip()
@@ -320,9 +323,7 @@ async def ask_gemini(
         },
         "contents": contents,
         "generationConfig": {
-            "temperature": 0.35,
-            "topP": 0.85,
-            "maxOutputTokens": 1200,
+            "maxOutputTokens": 3000,
         },
     }
 
@@ -1330,7 +1331,7 @@ def main():
     )
 
     app.run_polling(
-        drop_pending_updates=True
+        drop_pending_updates=False
     )
 
 
