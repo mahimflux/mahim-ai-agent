@@ -23,7 +23,7 @@ Current time in Dhaka: {now}.
 Reply with ONLY one JSON object:
 {{"action": "chat" | "draft" | "schedule" | "remind" | "read" | "news" | "list" | "cancel_all",
 "topic": "", "url": "", "text": "", "times": ["YYYY-MM-DD HH:MM"], "review": false}}
-draft = find or write a channel post now. schedule = post at given times.
+draft = find or write a channel post now (any request mentioning a post without a time). schedule = post at given times.
 review = true only if the owner wants to see scheduled posts before publishing.
 remind = remind the owner (text, times). read = read the link in url.
 news = show latest news about topic. list / cancel_all = scheduled jobs.
@@ -52,13 +52,19 @@ def parse_json(text):
 
 
 async def google_news(topic):
-    url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
-        {"q": f"{topic} when:2d", "hl": "en", "gl": "BD", "ceid": "BD:en"}
-    )
+    bangla = re.search(r"[\u0980-\u09ff]", topic)
+    lang = "bn" if bangla else "en"
     async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-        response = await client.get(url)
-        response.raise_for_status()
-    return bot.extract_rss_items(ET.fromstring(response.content))[:8]
+        for query in (f"{topic} when:7d", topic):
+            url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+                {"q": query, "hl": lang, "gl": "BD", "ceid": f"BD:{lang}"}
+            )
+            response = await client.get(url)
+            response.raise_for_status()
+            items = bot.extract_rss_items(ET.fromstring(response.content))[:8]
+            if items:
+                return items
+    return []
 
 
 async def read_page(url):
