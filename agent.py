@@ -2,6 +2,7 @@
 import asyncio
 import html
 import json
+import os
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -32,8 +33,9 @@ async def admin_only_notion(query):
 ROUTER = """You convert the channel owner's message (Bangla, Banglish or English) into JSON.
 Current time in Dhaka: {now}.
 Reply with ONLY one JSON object:
-{{"action": "chat" | "draft" | "schedule" | "remind" | "read" | "news" | "list" | "cancel_all",
+{{"action": "chat" | "note" | "draft" | "schedule" | "remind" | "read" | "news" | "list" | "cancel_all",
 "topic": "", "url": "", "text": "", "times": ["YYYY-MM-DD HH:MM"], "review": false}}
+note = save a note to Notion (text = the note).
 draft = find or write a channel post now (any request mentioning a post without a time). schedule = post at given times.
 review = true only if the owner wants to see scheduled posts before publishing.
 remind = remind the owner (text, times). read = read the link in url.
@@ -63,6 +65,35 @@ def parse_json(text):
         return json.loads(match.group(0)) if match else {}
     except ValueError:
         return {}
+
+
+async def save_note(message, text):
+    title = text.strip()[:2000]
+    if not title:
+        await message.reply_text("কী লিখে রাখব?")
+        return
+    token = os.environ.get("NOTION_TOKEN")
+    page_id = os.environ.get("NOTION_PAGE_ID")
+    if not token or not page_id:
+        await message.reply_text("Render-এ NOTION_TOKEN বা NOTION_PAGE_ID সেট করা নেই।")
+        return
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            "https://api.notion.com/v1/pages",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Notion-Version": "2022-06-28",
+            },
+            json={
+                "parent": {"page_id": page_id},
+                "properties": {"title": {"title": [{"text": {"content": title}}]}},
+            },
+        )
+    if response.is_success:
+        await message.reply_text("Notion-এ সেভ হয়েছে ✅")
+    else:
+        bot.log.error("Notion save failed: %s", response.text)
+        await message.reply_text(f"সেভ হলো না (কোড {response.status_code})।")
 
 
 async def google_news(topic):
@@ -212,7 +243,9 @@ async def act(update, context, plan):
     action = plan.get("action")
     topic = str(plan.get("topic") or "")
 
-    if action == "draft":
+    if action == "note":
+        await save_note(message, str(plan.get("text") or ""))
+    elif action == "draft":
         await send_draft(app, chat_id, topic)
     elif action in ("schedule", "remind"):
         kind = "remind" if action == "remind" else "post"
