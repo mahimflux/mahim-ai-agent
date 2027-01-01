@@ -1,5 +1,6 @@
-"""Run with: python agent.py  (bot.py stays unchanged, next to this file)."""
+"""Run with: python agent.py  (bot.py stays next to this file)."""
 import asyncio
+import html
 import json
 import re
 import urllib.parse
@@ -13,6 +14,8 @@ import bot
 DHAKA = timezone(timedelta(hours=6))
 YES = {"হ্যাঁ", "হ্যা", "ha", "haa", "yes", "ok", "post koro", "পোস্ট করো"}
 NO = {"না", "na", "no", "বাদ", "cancel"}
+COINS = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana", "bnb": "binancecoin"}
+AUTO_DEFAULT = bot.AUTO_PUBLISH_ENABLED
 
 original_reply = bot.reply
 original_post_init = bot.post_init
@@ -37,6 +40,9 @@ def db(query, args=()):
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, "
                 "run_at REAL, kind TEXT, chat_id INTEGER, data TEXT, review INTEGER)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"
             )
             rows = conn.execute(query, args).fetchall()
             conn.commit()
@@ -77,23 +83,48 @@ async def read_page(url):
     return re.sub(r"<[^>]+>", " ", " ".join(paragraphs))[:10000]
 
 
+async def send_price(message, coin):
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.get(
+                "https://api.coingecko.com/api/v3/simple/price",
+                params={"ids": COINS[coin], "vs_currencies": "usd",
+                        "include_24hr_change": "true"},
+            )
+            response.raise_for_status()
+        data = response.json()[COINS[coin]]
+        await message.reply_text(
+            f"{coin.upper()}: ${data['usd']:,}\n"
+            f"২৪ ঘণ্টায়: {data['usd_24h_change']:+.2f}%\n"
+            "সূত্র: CoinGecko"
+        )
+    except Exception:
+        bot.log.exception("Price failed")
+        await message.reply_text("এখন দাম আনা গেল না।")
+
+
 async def make_draft(topic):
-    if not topic:
-        return await bot.generate_channel_post()
-    items = [x for x in await google_news(topic) if not bot.was_published(x[1])]
+    found = await bot.fetch_telegram()
+    items = []
+    for name in bot.TG_CHANNELS:
+        items += [x for x in found if x[0] == name][-5:]
     if not items:
         return None
-    listing = "\n".join(f"{i}. {x[0]}" for i, x in enumerate(items, 1))
+    listing = "\n\n".join(f"{i}. {x[2][:400]}" for i, x in enumerate(items, 1))
     answer = await bot.ask_gemini(
-        f"Pick ONE reliable, non-advertising headline about: {topic}. "
-        "Output its number on the first line, then a short Bangla channel post "
-        "using only facts in that headline. Output 0 if none fits.\n" + listing
+        "Pick ONE post about earning, airdrop, NFT or a crypto project. "
+        f"Owner's topic (may be empty): {topic}. "
+        "Reject ads, referral spam, guaranteed profit and seed phrase requests. "
+        "Output its number on the first line, then a short Bangla post "
+        "using only facts from it. Output 0 if none fits.",
+        extra_context=listing,
     )
     first, _, text = answer.partition("\n")
     number = first.strip().strip(".*#")
     if not number.isdecimal() or not 1 <= int(number) <= len(items) or not text.strip():
         return None
-    return text.strip().replace("*", ""), items[int(number) - 1][1], ""
+    _, link, _, image = items[int(number) - 1]
+    return text.strip().replace("*", ""), link, image
 
 
 async def send_draft(app, chat_id, topic):
@@ -146,6 +177,22 @@ async def scheduler(app):
         await asyncio.sleep(30)
 
 
+def auto_is_on():
+    rows = db("SELECT value FROM settings WHERE key = 'auto'")
+    return rows[0][0] == "on" if rows else AUTO_DEFAULT
+
+
+async def auto_publisher(app):
+    await asyncio.sleep(60)
+    while True:
+        try:
+            if auto_is_on():
+                await bot.make_and_publish(app)
+        except Exception:
+            bot.log.exception("Auto publisher failed")
+        await asyncio.sleep(bot.POST_INTERVAL_HOURS * 3600)
+
+
 async def act(update, context, plan):
     """Return True if the message was handled."""
     message = update.effective_message
@@ -173,17 +220,21 @@ async def act(update, context, plan):
         )
     elif action == "news":
         items = await google_news(topic or "crypto")
+        lines = [
+            f'• <a href="{html.escape(x[1])}">{html.escape(x[0])}</a>'
+            for x in items[:5]
+        ]
         await message.reply_text(
-            "\n\n".join(f"{x[0]}\n{x[1]}" for x in items[:5])[:4000] or "কিছু পাওয়া যায়নি।"
+            "\n\n".join(lines) or "কিছু পাওয়া যায়নি।",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
         )
     elif action == "read" and str(plan.get("url", "")).startswith(("http://", "https://")):
         page = await read_page(plan["url"])
         if not page.strip():
             await message.reply_text("পেজটার লেখা পড়া গেল না।")
         else:
-            answer = await bot.ask_gemini(
-                "বাংলায় সংক্ষেপে সারাংশ করো।", extra_context=page
-            )
+            answer = await bot.ask_gemini("বাংলায় সংক্ষেপে সারাংশ করো।", extra_context=page)
             await message.reply_text(answer[:4000])
     elif action == "list":
         rows = db("SELECT run_at, kind, data FROM jobs ORDER BY run_at")
@@ -208,8 +259,26 @@ async def smart_reply(update, context):
         return
 
     text = message.text.strip()
+    word = text.lower().strip(" .!।?")
+
+    if re.search(r"(অটো|auto)[\s-]*(পোস্ট|post)", word):
+        words = set(re.split(r"[\s.!?।,]+", word))
+        off = words & {"বন্ধ", "off", "bondho", "stop"}
+        on = words & {"চালু", "on", "chalu", "start"}
+        if off or on:
+            db("INSERT OR REPLACE INTO settings VALUES ('auto', ?)",
+               ("off" if off else "on",))
+            await message.reply_text(
+                "অটো-পোস্ট বন্ধ করা হলো।" if off else "অটো-পোস্ট চালু করা হলো।"
+            )
+            return
+
+    price = re.fullmatch(r"(btc|eth|sol|bnb)\s*(price|dam|দাম)", word)
+    if price:
+        await send_price(message, price.group(1))
+        return
+
     draft = context.bot_data.get("draft")
-    word = text.lower().strip(" .!।")
     if draft and word in YES | NO:
         context.bot_data.pop("draft")
         if word in NO:
@@ -244,6 +313,8 @@ async def post_shutdown(app):
     await original_post_shutdown(app)
 
 
+bot.AUTO_PUBLISH_ENABLED = True  # লুপ চলবে, পোস্ট হবে শুধু অন থাকলে
+bot.auto_publisher = auto_publisher
 bot.reply = smart_reply
 bot.post_init = post_init
 bot.post_shutdown = post_shutdown
